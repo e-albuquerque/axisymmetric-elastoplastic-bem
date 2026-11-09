@@ -1,10 +1,11 @@
 !-----------------------------------------------------------------------
 ! MODULE: assembly_mod
-!> @brief Axisymmetric Elastostatic Boundary Element integration,
-!>        diagonal H-matrix evaluation (axial rigid-body + radial
-!>        inflation state), boundary & internal stress recovery, and
-!>        coupling matrices AB_MAT, AU_MAT, ASIG_MAT, and boundary rows
-!>        of ESIG_MAT (PBSCOEF).
+!> @brief Axisymmetric Elastostatic and Elastoplastic Boundary Element
+!>        integration, diagonal H-matrix evaluation, boundary & internal
+!>        stress recovery, coupling matrices (AB_MAT, AU_MAT, ASIG_MAT),
+!>        axisymmetric initial-stress domain cell integration (EB_MAT,
+!>        EU_MAT, ESIG_MAT for 6-node triangular and 8-node quadrilateral
+!>        cells), and incremental-iterative plasticity solver.
 !-----------------------------------------------------------------------
 module assembly_mod
     use data_mod
@@ -52,6 +53,20 @@ module assembly_mod
         0.13569567299548420, 0.09364675853811053, &
         0.05578772735141587, 0.02715981089923333, &
         0.00951518260284851, 0.00163815763359826 ]
+
+    ! Intrinsic coordinates and side node definitions for 8-node quadrilateral cells
+    real, parameter :: CORDL_QUAD(2, 8) = reshape([ &
+        -1.0, -1.0,   1.0, -1.0,   1.0,  1.0,  -1.0,  1.0, &
+         0.0, -1.0,   1.0,  0.0,   0.0,  1.0,  -1.0,  0.0 ], [2, 8])
+    integer, parameter :: NODEF_QUAD(3, 4) = reshape([ &
+        1, 2, 5,   2, 3, 6,   3, 4, 7,   4, 1, 8 ], [3, 4])
+
+    ! Intrinsic area coordinates (L1, L2) and side node definitions for 6-node triangular cells
+    real, parameter :: CORDL_TRI(2, 6) = reshape([ &
+        1.0, 0.0,   0.0, 1.0,   0.0, 0.0, &
+        0.5, 0.5,   0.0, 0.5,   0.5, 0.0 ], [2, 6])
+    integer, parameter :: NODEF_TRI(3, 3) = reshape([ &
+        1, 2, 4,   2, 3, 5,   3, 1, 6 ], [3, 3])
 
 contains
 
@@ -1620,5 +1635,1720 @@ contains
         end do
 
     end subroutine BOUND_STRESS
+
+    !===================================================================
+    ! STEP 4: AXISYMMETRIC INITIAL-STRESS DOMAIN CELL INTEGRATION
+    !===================================================================
+
+    !-------------------------------------------------------------------
+    !> @brief Computes axisymmetric initial-stress influence matrices
+    !>        EB_MAT, EU_MAT, and interior rows of ESIG_MAT over
+    !>        quadratic internal cells (NODC = 6 triangles or 8 quads).
+    !-------------------------------------------------------------------
+    subroutine NL_COEFS()
+        implicit none
+
+        write(*, '(/10X, "Forming Axisymmetric PLASTIC Coefficient Matrices (NCELL=", I4, ", NODC=", I2, ")...")') &
+            NCELL, NODC
+
+        ! 1. Initial-stress coefficients E_ikl^axi for boundary & interior displacements (NTU = 4)
+        call INT_CELL_AXI(4, 2, 1, NTP)
+
+        ! 2. Initial-stress coefficients E_ijkl^axi for interior stresses (NTU = 5)
+        if (L > 0) then
+            call INT_CELL_AXI(5, NSIG, N + 1, NTP)
+        end if
+    end subroutine NL_COEFS
+
+    !-------------------------------------------------------------------
+    !> @brief Integrates axisymmetric initial-stress kernels E_ikl^axi
+    !>        (NTU = 4) or E_ijkl^axi (NTU = 5) over all domain cells
+    !>        in parallel using OpenMP, including toroidal CPV
+    !>        singularity subtraction and convective free terms F_ijkl.
+    !-------------------------------------------------------------------
+    subroutine INT_CELL_AXI(NTU, NROW, NBEG, NEND)
+        implicit none
+        integer, intent(in) :: NTU, NROW, NBEG, NEND
+
+        integer :: IPOIN, ICELL, ID, LND, NCS, I, J, K, L_IDX, NP, JP, MP, IP_COL, NGS_SING
+        real    :: RLEVL, AXIS_TOL, CP(2), CK(2, NODC), PKERN(6, NSIG * NODC), ROW_COEF(NROW, NTSF), TERM
+
+        RLEVL    = real(2 - 5 + NTU) ! RLEVL = 1 for NTU=4, 2 for NTU=5
+        AXIS_TOL = 1.0e-12 * DMAX
+
+        NGS_SING = 8
+        if (NAUTO > 0) then
+            NGS_SING = min(10, NAUTO)
+        else if (NAUTO < 0) then
+            NGS_SING = min(10, max(8, iabs(NAUTO)))
+        end if
+
+        !$omp parallel do default(shared) &
+        !$omp private(IPOIN, ICELL, ID, LND, NCS, I, J, K, L_IDX, NP, JP, MP, IP_COL, &
+        !$omp         CP, CK, PKERN, ROW_COEF, TERM) &
+        !$omp schedule(dynamic)
+        do IPOIN = NBEG, NEND
+            CP(1:2)                  = CD(1:2, IPOIN)
+            ROW_COEF(1:NROW, 1:NTSF) = 0.0
+
+            do ICELL = 1, NCELL
+                PKERN(1:NROW, 1:NSIG*NODC) = 0.0
+                NCS = 0
+                do ID = 1, NODC
+                    LND = LNDC(ID, ICELL)
+                    if (LND == IPOIN) NCS = ID
+                    CK(1:2, ID) = CD(1:2, LND)
+                end do
+
+                if (NCS == 0) then
+                    call ADAPTINT_CELL_AXI(NODC, CK, CP, NTU, RLEVL, NGS_SING, PKERN)
+                else
+                    call SIN_CELL_AXI(NODC, NCS, NTU, CK, CP, RLEVL, NGS_SING, PKERN)
+                end if
+
+                ! Assemble cell nodal contributions into ROW_COEF
+                do ID = 1, NODC
+                    NP = NSIG * (LNDC(ID, ICELL) - 1)
+                    JP = NSIG * (ID - 1)
+                    do I = 1, NROW
+                        MP = I
+                        if (NTU == 5) MP = INX(I)
+                        do J = 1, NSIG
+                            ROW_COEF(I, NP + J) = ROW_COEF(I, NP + J) + RE(J) * PKERN(MP, JP + INX(J))
+                        end do
+                    end do
+                end do
+            end do
+
+            ! Enforce exact symmetry on r_p = 0 if collocation point lies on the z-axis
+            if (CP(1) <= AXIS_TOL) then
+                if (NTU == 4) then
+                    ROW_COEF(1, 1:NTSF) = 0.0
+                else if (NTU == 5) then
+                    ROW_COEF(3, 1:NTSF) = 0.0
+                    ROW_COEF(4, 1:NTSF) = ROW_COEF(1, 1:NTSF)
+                end if
+            end if
+
+            ! Convective + initial-stress free terms F_ijkl^sigma for interior stresses (NTU == 5)
+            ! matching the toroidal (meridian-circle) CPV exclusion neighborhood
+            if (NTU == 5) then
+                IP_COL = NSIG * (IPOIN - 1)
+                NP     = 0
+                do K = 1, 2
+                    do L_IDX = K, 2
+                        NP = NP + 1
+                        MP = 0
+                        do I = 1, 2
+                            do J = I, 2
+                                MP   = MP + 1
+                                TERM = -1.0 / (8.0 * PR1) * (2.0 - DLT(K, L_IDX)) * &
+                                       (0.5 * CJUP * (DLT(I, K) * DLT(J, L_IDX) + DLT(I, L_IDX) * DLT(J, K)) + &
+                                        (1.0 - GAM * PR) * DLT(I, J) * DLT(K, L_IDX))
+                                ROW_COEF(INX(MP), IP_COL + INX(NP)) = &
+                                    ROW_COEF(INX(MP), IP_COL + INX(NP)) + TERM
+                            end do
+                        end do
+                        ROW_COEF(4, IP_COL + INX(NP)) = &
+                            ROW_COEF(4, IP_COL + INX(NP)) + (PR / (2.0 * PR1)) * DLT(K, L_IDX)
+                    end do
+                end do
+                ROW_COEF(4, IP_COL + 4) = ROW_COEF(4, IP_COL + 4) - 1.0
+            end if
+
+            ! Store assembled rows in EB_MAT / EU_MAT (NTU == 4) or ESIG_MAT (NTU == 5)
+            if (NTU == 4) then
+                if (IPOIN <= N) then
+                    EB_MAT(2*IPOIN - 1, 1:NTSF) = ROW_COEF(1, 1:NTSF)
+                    EB_MAT(2*IPOIN,     1:NTSF) = ROW_COEF(2, 1:NTSF)
+                else
+                    EU_MAT(2*(IPOIN - N) - 1, 1:NTSF) = ROW_COEF(1, 1:NTSF)
+                    EU_MAT(2*(IPOIN - N),     1:NTSF) = ROW_COEF(2, 1:NTSF)
+                end if
+            else if (NTU == 5) then
+                ESIG_MAT(NSIG*(IPOIN - 1) + 1 : NSIG*IPOIN, 1:NTSF) = ROW_COEF(1:NSIG, 1:NTSF)
+            end if
+        end do
+        !$omp end parallel do
+
+    end subroutine INT_CELL_AXI
+
+    !-------------------------------------------------------------------
+    !> @brief Evaluates shape functions SHAP(1:NODC_IN) and relative
+    !>        position vector RI = X(XI) - CP in the (r, z) plane for
+    !>        NODC_IN = 6 (triangle), 8 (quadrilateral), or 4 (sub-quad).
+    !-------------------------------------------------------------------
+    pure subroutine SHAPEF_CELL_2D(NODC_IN, XI, CK, CP, SHAP, RI, R2)
+        implicit none
+        integer, intent(in) :: NODC_IN
+        real, intent(in)    :: XI(2), CK(2, NODC_IN), CP(2)
+        real, intent(out)   :: SHAP(NODC_IN), RI(2), R2
+
+        integer :: I, ID
+        real    :: L1, L2, L3, C1, C2, WL
+
+        if (NODC_IN == 6) then
+            L1      = XI(1)
+            L2      = XI(2)
+            L3      = 1.0 - L1 - L2
+            SHAP(1) = L1 * (2.0 * L1 - 1.0)
+            SHAP(2) = L2 * (2.0 * L2 - 1.0)
+            SHAP(3) = L3 * (2.0 * L3 - 1.0)
+            SHAP(4) = 4.0 * L1 * L2
+            SHAP(5) = 4.0 * L2 * L3
+            SHAP(6) = 4.0 * L3 * L1
+        else
+            do I = 1, 4
+                C1      = CORDL_QUAD(1, I)
+                C2      = CORDL_QUAD(2, I)
+                SHAP(I) = 0.25 * (1.0 + C1 * XI(1)) * (1.0 + C2 * XI(2))
+            end do
+            if (NODC_IN == 8) then
+                do I = 1, 4
+                    C1        = CORDL_QUAD(1, I)
+                    C2        = CORDL_QUAD(2, I)
+                    SHAP(I)   = SHAP(I) * (C1 * XI(1) + C2 * XI(2) - 1.0)
+                    C1        = CORDL_QUAD(1, I + 4)
+                    C2        = CORDL_QUAD(2, I + 4)
+                    WL        = C1 * XI(1) + C2 * XI(2)
+                    SHAP(I+4) = 0.5 * (WL + 1.0) * (1.0 - (C1 * XI(2))**2 - (C2 * XI(1))**2)
+                end do
+            end if
+        end if
+
+        R2 = 0.0
+        do I = 1, 2
+            RI(I) = -CP(I)
+            do ID = 1, NODC_IN
+                RI(I) = RI(I) + SHAP(ID) * CK(I, ID)
+            end do
+            R2 = R2 + RI(I) * RI(I)
+        end do
+    end subroutine SHAPEF_CELL_2D
+
+    !-------------------------------------------------------------------
+    !> @brief Evaluates shape function derivatives DN(2, NODC_IN),
+    !>        Jacobian matrix GD(2, 2), and area Jacobian FJCB in the
+    !>        (r, z) meridian plane for NODC_IN = 6, 8, or 4.
+    !-------------------------------------------------------------------
+    pure subroutine DSHAPE_CELL_2D(NODC_IN, XI, CK, FJCB, DN, GD)
+        implicit none
+        integer, intent(in) :: NODC_IN
+        real, intent(in)    :: XI(2), CK(2, NODC_IN)
+        real, intent(out)   :: FJCB, DN(2, NODC_IN), GD(2, 2)
+
+        integer :: I, J, ID
+        real    :: L1, L2, L3, C1, C2, S, T
+
+        if (NODC_IN == 6) then
+            L1       = XI(1)
+            L2       = XI(2)
+            L3       = 1.0 - L1 - L2
+            DN(1, 1) =  4.0 * L1 - 1.0;        DN(2, 1) =  0.0
+            DN(1, 2) =  0.0;                   DN(2, 2) =  4.0 * L2 - 1.0
+            DN(1, 3) = -(4.0 * L3 - 1.0);      DN(2, 3) = -(4.0 * L3 - 1.0)
+            DN(1, 4) =  4.0 * L2;              DN(2, 4) =  4.0 * L1
+            DN(1, 5) = -4.0 * L2;              DN(2, 5) =  4.0 * (L3 - L2)
+            DN(1, 6) =  4.0 * (L3 - L1);       DN(2, 6) = -4.0 * L1
+        else
+            do I = 1, 4
+                C1       = CORDL_QUAD(1, I)
+                C2       = CORDL_QUAD(2, I)
+                DN(1, I) = 0.25 * C1 * (1.0 + C2 * XI(2))
+                DN(2, I) = 0.25 * C2 * (1.0 + C1 * XI(1))
+            end do
+            if (NODC_IN == 8) then
+                do I = 1, 4
+                    C1         = CORDL_QUAD(1, I)
+                    C2         = CORDL_QUAD(2, I)
+                    S          = C1 * XI(1) + C2 * XI(2) - 1.0
+                    DN(1, I)   = DN(1, I) * S + 0.25 * (1.0 + C1 * XI(1)) * (1.0 + C2 * XI(2)) * C1
+                    DN(2, I)   = DN(2, I) * S + 0.25 * (1.0 + C1 * XI(1)) * (1.0 + C2 * XI(2)) * C2
+                    C1         = CORDL_QUAD(1, I + 4)
+                    C2         = CORDL_QUAD(2, I + 4)
+                    S          = 1.0 + C1 * XI(1) + C2 * XI(2)
+                    T          = 1.0 - (C1 * XI(2))**2 - (C2 * XI(1))**2
+                    DN(1, I+4) = 0.5 * C1 * T - C2 * C2 * XI(1) * S
+                    DN(2, I+4) = 0.5 * C2 * T - C1 * C1 * XI(2) * S
+                end do
+            end if
+        end if
+
+        do I = 1, 2
+            do J = 1, 2
+                GD(I, J) = 0.0
+                do ID = 1, NODC_IN
+                    GD(I, J) = GD(I, J) + DN(J, ID) * CK(I, ID)
+                end do
+            end do
+        end do
+
+        FJCB = abs(GD(1, 1) * GD(2, 2) - GD(1, 2) * GD(2, 1))
+    end subroutine DSHAPE_CELL_2D
+
+    !-------------------------------------------------------------------
+    !> @brief Evaluates 1D line shape functions and outward normal on a
+    !>        3-node quadratic cell side [node1(-1), node2(+1), node3(0)].
+    !-------------------------------------------------------------------
+    pure subroutine SHAPEF_SIDE_2D(XI1, CSID, CP, SHAP_S, RI, R2, COSB, FJCB)
+        implicit none
+        real, intent(in)  :: XI1, CSID(2, 3), CP(2)
+        real, intent(out) :: SHAP_S(3), RI(2), R2, COSB(2), FJCB
+
+        real :: DN_S(3), GD_S(2)
+        integer :: I, ID
+
+        SHAP_S(1) = -0.5 * XI1 * (1.0 - XI1)
+        SHAP_S(2) =  0.5 * XI1 * (1.0 + XI1)
+        SHAP_S(3) =  1.0 - XI1 * XI1
+
+        DN_S(1) = -0.5 * (1.0 - 2.0 * XI1)
+        DN_S(2) =  0.5 * (1.0 + 2.0 * XI1)
+        DN_S(3) = -2.0 * XI1
+
+        R2 = 0.0
+        do I = 1, 2
+            RI(I)   = -CP(I)
+            GD_S(I) = 0.0
+            do ID = 1, 3
+                RI(I)   = RI(I)   + SHAP_S(ID) * CSID(I, ID)
+                GD_S(I) = GD_S(I) + DN_S(ID)   * CSID(I, ID)
+            end do
+            R2 = R2 + RI(I) * RI(I)
+        end do
+
+        FJCB    = sqrt(GD_S(1)**2 + GD_S(2)**2)
+        COSB(1) =  GD_S(2) / FJCB
+        COSB(2) = -GD_S(1) / FJCB
+    end subroutine SHAPEF_SIDE_2D
+
+    !-------------------------------------------------------------------
+    !> @brief Adaptive Gauss quadrature with automatic sub-cell
+    !>        subdivision over a non-singular axisymmetric cell
+    !>        (NODC_IN = 6 triangle or NODC_IN = 8 quadrilateral).
+    !-------------------------------------------------------------------
+    subroutine ADAPTINT_CELL_AXI(NODC_IN, CK, CP, NTU, RLEVL, NGS_SING, PKERN)
+        implicit none
+        integer, intent(in)    :: NODC_IN, NTU, NGS_SING
+        real,    intent(in)    :: CK(2, NODC_IN), CP(2), RLEVL
+        real,    intent(inout) :: PKERN(6, NSIG * NODC_IN)
+
+        integer, parameter :: MGAUS = 10
+        integer :: ISID, IG, I, J, ISUB1, ISUB2, NGSP1, NGSP2, NSUB1, NSUB2, ID
+        integer :: N1_S, N2_S, N3_S, DUMMY_SUB
+        real    :: POSG1(MGAUS), WEIT1(MGAUS), POSG2(MGAUS), WEIT2(MGAUS)
+        real    :: CSID(2, 3), SHAP_S(3), RI(2), COSB(2), SHAP(NODC_IN), DN(2, NODC_IN), GD(2, 2)
+        real    :: SHAP4(4), DN4(2, 4), CSUB(2, 4), XIC(2), XI(2), ETA(2)
+        real    :: AL(2), DGS(2), AVL, DISL, R2, FJCB, FJCBL, WJCB
+        real    :: LA(2), LB(2), LC(2), CEN_L(2), H_STEP, RHO, S_PAR, AREA2
+
+        call GAUSSV(NGS_SING, POSG1, WEIT1)
+
+        if (NODC_IN == 6) then
+            AVL = 0.0
+            do ISID = 1, 3
+                N1_S = NODEF_TRI(1, ISID)
+                N2_S = NODEF_TRI(2, ISID)
+                N3_S = NODEF_TRI(3, ISID)
+                CSID(:, 1) = CK(:, N1_S)
+                CSID(:, 2) = CK(:, N2_S)
+                CSID(:, 3) = CK(:, N3_S)
+                AL(1) = 0.0
+                do IG = 1, NGS_SING
+                    call SHAPEF_SIDE_2D(POSG1(IG), CSID, CP, SHAP_S, RI, R2, COSB, FJCB)
+                    AL(1) = AL(1) + FJCB * WEIT1(IG)
+                end do
+                AVL = AVL + AL(1) / 3.0
+            end do
+            AL(1) = AVL; AL(2) = AVL
+
+            call MINDIST_TRI_2D(CK, CP, AVL, XIC, DISL)
+            call CHOSEGP_1D(RLEVL, AVL, DISL, 1, MGAUS, NGSP1, NSUB1)
+
+            if (NSUB1 == 1) then
+                call GAUSSV(NGSP1, POSG1, WEIT1)
+                LA = [1.0, 0.0]; LB = [0.0, 1.0]; LC = [0.0, 0.0]
+                do I = 1, NGSP1
+                    RHO   = 0.5 * (1.0 + POSG1(I))
+                    FJCBL = 0.25 * RHO
+                    do J = 1, NGSP1
+                        S_PAR = 0.5 * (1.0 + POSG1(J))
+                        XI(1) = (1.0 - RHO) * LC(1) + RHO * ((1.0 - S_PAR) * LA(1) + S_PAR * LB(1))
+                        XI(2) = (1.0 - RHO) * LC(2) + RHO * ((1.0 - S_PAR) * LA(2) + S_PAR * LB(2))
+                        call SHAPEF_CELL_2D(6, XI, CK, CP, SHAP, RI, R2)
+                        call DSHAPE_CELL_2D(6, XI, CK, FJCB, DN, GD)
+                        WJCB = FJCB * FJCBL * WEIT1(I) * WEIT1(J)
+                        call EVAL_KE_AXI(CP, RI, R2, WJCB, 6, NTU, 0, SHAP, PKERN)
+                    end do
+                end do
+            else
+                H_STEP = 1.0 / real(NSUB1)
+                AREA2  = H_STEP * H_STEP
+                do ISUB1 = 0, NSUB1 - 1
+                    do ISUB2 = 0, NSUB1 - 1 - ISUB1
+                        ! 1. Upward sub-triangle
+                        LA = [real(ISUB1 + 1) * H_STEP, real(ISUB2)     * H_STEP]
+                        LB = [real(ISUB1)     * H_STEP, real(ISUB2 + 1) * H_STEP]
+                        LC = [real(ISUB1)     * H_STEP, real(ISUB2)     * H_STEP]
+                        CEN_L = (LA + LB + LC) / 3.0
+                        call SHAPEF_CELL_2D(6, CEN_L, CK, CP, SHAP, RI, R2)
+                        call CHOSEGP_1D(RLEVL, AVL / real(NSUB1), sqrt(R2), 0, MGAUS, NGSP1, NSUB2)
+                        call GAUSSV(NGSP1, POSG1, WEIT1)
+                        do I = 1, NGSP1
+                            RHO   = 0.5 * (1.0 + POSG1(I))
+                            FJCBL = 0.25 * RHO * AREA2
+                            do J = 1, NGSP1
+                                S_PAR = 0.5 * (1.0 + POSG1(J))
+                                XI(1) = (1.0 - RHO) * LC(1) + RHO * ((1.0 - S_PAR) * LA(1) + S_PAR * LB(1))
+                                XI(2) = (1.0 - RHO) * LC(2) + RHO * ((1.0 - S_PAR) * LA(2) + S_PAR * LB(2))
+                                call SHAPEF_CELL_2D(6, XI, CK, CP, SHAP, RI, R2)
+                                call DSHAPE_CELL_2D(6, XI, CK, FJCB, DN, GD)
+                                WJCB = FJCB * FJCBL * WEIT1(I) * WEIT1(J)
+                                call EVAL_KE_AXI(CP, RI, R2, WJCB, 6, NTU, 0, SHAP, PKERN)
+                            end do
+                        end do
+
+                        ! 2. Downward sub-triangle (if inside reference triangle)
+                        if (ISUB1 + ISUB2 < NSUB1 - 1) then
+                            LA = [real(ISUB1 + 1) * H_STEP, real(ISUB2)     * H_STEP]
+                            LB = [real(ISUB1)     * H_STEP, real(ISUB2 + 1) * H_STEP]
+                            LC = [real(ISUB1 + 1) * H_STEP, real(ISUB2 + 1) * H_STEP]
+                            CEN_L = (LA + LB + LC) / 3.0
+                            call SHAPEF_CELL_2D(6, CEN_L, CK, CP, SHAP, RI, R2)
+                            call CHOSEGP_1D(RLEVL, AVL / real(NSUB1), sqrt(R2), 0, MGAUS, NGSP1, NSUB2)
+                            call GAUSSV(NGSP1, POSG1, WEIT1)
+                            do I = 1, NGSP1
+                                RHO   = 0.5 * (1.0 + POSG1(I))
+                                FJCBL = 0.25 * RHO * AREA2
+                                do J = 1, NGSP1
+                                    S_PAR = 0.5 * (1.0 + POSG1(J))
+                                    XI(1) = (1.0 - RHO) * LC(1) + RHO * ((1.0 - S_PAR) * LA(1) + S_PAR * LB(1))
+                                    XI(2) = (1.0 - RHO) * LC(2) + RHO * ((1.0 - S_PAR) * LA(2) + S_PAR * LB(2))
+                                    call SHAPEF_CELL_2D(6, XI, CK, CP, SHAP, RI, R2)
+                                    call DSHAPE_CELL_2D(6, XI, CK, FJCB, DN, GD)
+                                    WJCB = FJCB * FJCBL * WEIT1(I) * WEIT1(J)
+                                    call EVAL_KE_AXI(CP, RI, R2, WJCB, 6, NTU, 0, SHAP, PKERN)
+                                end do
+                            end do
+                        end if
+                    end do
+                end do
+            end if
+
+        else
+            ! 8-node quadrilateral cell
+            AVL = 0.0
+            do ISID = 1, 2
+                AL(ISID) = 0.0
+                XI       = 0.0
+                do IG = 1, NGS_SING
+                    XI(ISID) = POSG1(IG)
+                    call DSHAPE_CELL_2D(8, XI, CK, FJCB, DN, GD)
+                    FJCB     = sqrt(GD(1, ISID)**2 + GD(2, ISID)**2)
+                    AL(ISID) = AL(ISID) + FJCB * WEIT1(IG)
+                end do
+                AVL = AVL + 0.5 * AL(ISID)
+            end do
+
+            call MINDIST_QUAD_2D(8, CK, CP, AVL, XIC, DISL)
+            call CHOSEGP_1D(RLEVL, AL(1), DISL, 1, MGAUS, NGSP1, NSUB1)
+            call CHOSEGP_1D(RLEVL, AL(2), DISL, 1, MGAUS, NGSP2, NSUB2)
+
+            if (NSUB1 + NSUB2 == 2) then
+                call GAUSSV(NGSP1, POSG1, WEIT1)
+                call GAUSSV(NGSP2, POSG2, WEIT2)
+                do J = 1, NGSP2
+                    do I = 1, NGSP1
+                        XI = [POSG1(I), POSG2(J)]
+                        call SHAPEF_CELL_2D(8, XI, CK, CP, SHAP, RI, R2)
+                        call DSHAPE_CELL_2D(8, XI, CK, FJCB, DN, GD)
+                        WJCB = FJCB * WEIT1(I) * WEIT2(J)
+                        call EVAL_KE_AXI(CP, RI, R2, WJCB, 8, NTU, 0, SHAP, PKERN)
+                    end do
+                end do
+            else
+                DGS(1) = 2.0 / real(NSUB1)
+                DGS(2) = 2.0 / real(NSUB2)
+                AL(1)  = AL(1) / real(NSUB1)
+                AL(2)  = AL(2) / real(NSUB2)
+                do ID = 1, 4
+                    CSUB(2, ID) = -1.0 + (CORDL_QUAD(2, ID) + 1.0) / real(NSUB2)
+                end do
+                do ISUB2 = 1, NSUB2
+                    do ID = 1, 4
+                        CSUB(1, ID) = -1.0 + (CORDL_QUAD(1, ID) + 1.0) / real(NSUB1)
+                    end do
+                    do ISUB1 = 1, NSUB1
+                        call MINDIST_QUAD_2D(4, CSUB, XIC, 1.0, XI, DISL)
+                        call SHAPEF_CELL_2D(4, XI, CSUB, [0.0, 0.0], SHAP4, RI, R2)
+                        call SHAPEF_CELL_2D(8, RI, CK, CP, SHAP, XI, R2)
+                        call CHOSEGP_1D(RLEVL, AL(1), sqrt(R2), 0, MGAUS, NGSP1, DUMMY_SUB)
+                        call CHOSEGP_1D(RLEVL, AL(2), sqrt(R2), 0, MGAUS, NGSP2, DUMMY_SUB)
+                        call GAUSSV(NGSP1, POSG1, WEIT1)
+                        call GAUSSV(NGSP2, POSG2, WEIT2)
+                        do J = 1, NGSP2
+                            do I = 1, NGSP1
+                                ETA = [POSG1(I), POSG2(J)]
+                                call SHAPEF_CELL_2D(4, ETA, CSUB, [0.0, 0.0], SHAP4, XI, R2)
+                                call DSHAPE_CELL_2D(4, ETA, CSUB, FJCBL, DN4, GD)
+                                call SHAPEF_CELL_2D(8, XI, CK, CP, SHAP, RI, R2)
+                                call DSHAPE_CELL_2D(8, XI, CK, FJCB, DN, GD)
+                                WJCB = FJCB * FJCBL * WEIT1(I) * WEIT2(J)
+                                call EVAL_KE_AXI(CP, RI, R2, WJCB, 8, NTU, 0, SHAP, PKERN)
+                            end do
+                        end do
+                        CSUB(1, 1:4) = CSUB(1, 1:4) + DGS(1)
+                    end do
+                    CSUB(2, 1:4) = CSUB(2, 1:4) + DGS(2)
+                end do
+            end if
+        end if
+
+    end subroutine ADAPTINT_CELL_AXI
+
+    !-------------------------------------------------------------------
+    !> @brief Singular cell integration (NCS > 0) for axisymmetric cells
+    !>        (NODC_IN = 6 triangles or NODC_IN = 8 quadrilaterals)
+    !>        combining polar/degenerate sub-triangle regularization of
+    !>        (2*pi*r_q * E_ijkl^axi * N_a - delta_{a,NCS} * E_ijkl^2D)
+    !>        with the non-adjacent boundary integral CELL_BOUND_2D.
+    !-------------------------------------------------------------------
+    subroutine SIN_CELL_AXI(NODC_IN, NCS, NTU, CK, CP, RLEVL, NGS_SING, PKERN)
+        implicit none
+        integer, intent(in)    :: NODC_IN, NCS, NTU, NGS_SING
+        real,    intent(in)    :: CK(2, NODC_IN), CP(2), RLEVL
+        real,    intent(inout) :: PKERN(6, NSIG * NODC_IN)
+
+        integer :: MSUB, ISN, ISUB, ID, I, J, N1_S, N2_S, N3_S
+        integer :: NSB(4)
+        real    :: POSG(10), WEIT(10), CSID(2, 3), CSUB(2, 4), XIS(2), LA(2), LB(2), LC(2)
+        real    :: ETA(2), XI(2), RI(2), SHAP4(4), DN4(2, 4), SHAP(NODC_IN), DN(2, NODC_IN), GD(2, 2)
+        real    :: R2, FJCB, FJCBL, WJCB, RHO, S_PAR, AREA2, AXIS_TOL
+
+        ISN      = NCS
+        if (NTU == 4) ISN = 0
+        AXIS_TOL = 1.0e-12 * DMAX
+
+        call GAUSSV(NGS_SING, POSG, WEIT)
+
+        if (NODC_IN == 6) then
+            MSUB = 3
+            LC   = CORDL_TRI(1:2, NCS)
+            do ISUB = 1, MSUB
+                NSB(ISUB) = 1
+                do ID = 1, 3
+                    if (NODEF_TRI(ID, ISUB) == NCS) NSB(ISUB) = 0
+                end do
+                if (NSB(ISUB) == 0) cycle
+
+                N1_S = NODEF_TRI(1, ISUB)
+                N2_S = NODEF_TRI(2, ISUB)
+                N3_S = NODEF_TRI(3, ISUB)
+
+                ! Line integral of leading 2D CPV part over non-adjacent cell side
+                if (NTU == 5 .and. CP(1) > AXIS_TOL) then
+                    CSID(1:2, 1) = CK(1:2, N1_S)
+                    CSID(1:2, 2) = CK(1:2, N2_S)
+                    CSID(1:2, 3) = CK(1:2, N3_S)
+                    call CELL_BOUND_2D(NODC_IN, NTU, ISN, CP, CSID, RLEVL, NGS_SING, PKERN)
+                end if
+
+                ! Polar/Duffy degenerate sub-triangle collapsing at singular node LC
+                LA    = CORDL_TRI(1:2, N1_S)
+                LB    = CORDL_TRI(1:2, N2_S)
+                AREA2 = abs((LA(1) - LC(1)) * (LB(2) - LC(2)) - (LA(2) - LC(2)) * (LB(1) - LC(1)))
+
+                do I = 1, NGS_SING
+                    RHO   = 0.5 * (1.0 + POSG(I))
+                    FJCBL = 0.25 * RHO * AREA2
+                    do J = 1, NGS_SING
+                        S_PAR = 0.5 * (1.0 + POSG(J))
+                        XI(1) = (1.0 - RHO) * LC(1) + RHO * ((1.0 - S_PAR) * LA(1) + S_PAR * LB(1))
+                        XI(2) = (1.0 - RHO) * LC(2) + RHO * ((1.0 - S_PAR) * LA(2) + S_PAR * LB(2))
+                        call SHAPEF_CELL_2D(6, XI, CK, CP, SHAP, RI, R2)
+                        call DSHAPE_CELL_2D(6, XI, CK, FJCB, DN, GD)
+                        WJCB = FJCB * FJCBL * WEIT(I) * WEIT(J)
+                        call EVAL_KE_AXI(CP, RI, R2, WJCB, 6, NTU, ISN, SHAP, PKERN)
+                    end do
+                end do
+            end do
+
+        else
+            ! 8-node quadrilateral cell
+            MSUB = 4
+            XIS  = CORDL_QUAD(1:2, NCS)
+            do ISUB = 1, MSUB
+                NSB(ISUB) = 1
+                do ID = 1, 3
+                    if (NODEF_QUAD(ID, ISUB) == NCS) NSB(ISUB) = 0
+                end do
+                if (NSB(ISUB) == 0) cycle
+
+                N1_S = NODEF_QUAD(1, ISUB)
+                N2_S = NODEF_QUAD(2, ISUB)
+                N3_S = NODEF_QUAD(3, ISUB)
+
+                if (NTU == 5 .and. CP(1) > AXIS_TOL) then
+                    CSID(1:2, 1) = CK(1:2, N1_S)
+                    CSID(1:2, 2) = CK(1:2, N2_S)
+                    CSID(1:2, 3) = CK(1:2, N3_S)
+                    call CELL_BOUND_2D(NODC_IN, NTU, ISN, CP, CSID, RLEVL, NGS_SING, PKERN)
+                end if
+
+                ! Collapse quad vertices not on side ISUB onto singular node XIS
+                do ID = 1, 4
+                    if (ID == N1_S .or. ID == N2_S) then
+                        CSUB(1:2, ID) = CORDL_QUAD(1:2, ID)
+                    else
+                        CSUB(1:2, ID) = XIS(1:2)
+                    end if
+                end do
+
+                do J = 1, NGS_SING
+                    do I = 1, NGS_SING
+                        ETA = [POSG(I), POSG(J)]
+                        call SHAPEF_CELL_2D(4, ETA, CSUB, [0.0, 0.0], SHAP4, XI, R2)
+                        call DSHAPE_CELL_2D(4, ETA, CSUB, FJCBL, DN4, GD)
+                        call SHAPEF_CELL_2D(8, XI, CK, CP, SHAP, RI, R2)
+                        call DSHAPE_CELL_2D(8, XI, CK, FJCB, DN, GD)
+                        WJCB = FJCB * FJCBL * WEIT(I) * WEIT(J)
+                        call EVAL_KE_AXI(CP, RI, R2, WJCB, 8, NTU, ISN, SHAP, PKERN)
+                    end do
+                end do
+            end do
+        end if
+
+    end subroutine SIN_CELL_AXI
+
+    !-------------------------------------------------------------------
+    !> @brief Evaluates the 1D boundary line integral of E_ijkl^2D *
+    !>        (r . n) * ln(rho) over a non-adjacent 3-node side CSID of
+    !>        a singular cell when NTU == 5 (Gao & Davies Eq. 9.10).
+    !-------------------------------------------------------------------
+    subroutine CELL_BOUND_2D(NODC_IN, NTU, NCS, CP, CSID, RLEVL, NGS_SING, PKERN)
+        implicit none
+        integer, intent(in)    :: NODC_IN, NTU, NCS, NGS_SING
+        real,    intent(in)    :: CP(2), CSID(2, 3), RLEVL
+        real,    intent(inout) :: PKERN(6, NSIG * NODC_IN)
+
+        integer, parameter :: MGAUS = 10
+        integer :: IG, NGSP1, NSUB1, ISUB1, DUMMY_SUB
+        real    :: POSG(MGAUS), WEIT(MGAUS), SHAP_S(3), RI(2), COSB(2), DUMMY_SHAP(1)
+        real    :: AL_SIDE, DISL, R2, FJCB, RN, WJCB, XI1, DGS, X_START, X_MID
+
+        DUMMY_SHAP(1) = 1.0
+
+        call GAUSSV(NGS_SING, POSG, WEIT)
+        AL_SIDE = 0.0
+        DISL    = 1.0e20
+        do IG = 1, NGS_SING
+            call SHAPEF_SIDE_2D(POSG(IG), CSID, CP, SHAP_S, RI, R2, COSB, FJCB)
+            AL_SIDE = AL_SIDE + FJCB * WEIT(IG)
+            if (sqrt(R2) < DISL) DISL = sqrt(R2)
+        end do
+
+        call CHOSEGP_1D(RLEVL, AL_SIDE, DISL, 1, MGAUS, NGSP1, NSUB1)
+
+        if (NSUB1 == 1) then
+            call GAUSSV(NGSP1, POSG, WEIT)
+            do IG = 1, NGSP1
+                call SHAPEF_SIDE_2D(POSG(IG), CSID, CP, SHAP_S, RI, R2, COSB, FJCB)
+                RN   = RI(1) * COSB(1) + RI(2) * COSB(2)
+                WJCB = FJCB * WEIT(IG) * RN
+                if (NTU == 5) WJCB = WJCB * log(sqrt(R2))
+                call EVAL_KE_2D(RI, R2, WJCB, 1, NTU, NCS, DUMMY_SHAP, PKERN)
+            end do
+        else
+            DGS     = 2.0 / real(NSUB1)
+            X_START = -1.0
+            do ISUB1 = 1, NSUB1
+                X_MID = X_START + 0.5 * DGS
+                call SHAPEF_SIDE_2D(X_MID, CSID, CP, SHAP_S, RI, R2, COSB, FJCB)
+                call CHOSEGP_1D(RLEVL, AL_SIDE / real(NSUB1), sqrt(R2), 0, MGAUS, NGSP1, DUMMY_SUB)
+                call GAUSSV(NGSP1, POSG, WEIT)
+                do IG = 1, NGSP1
+                    XI1 = X_MID + 0.5 * DGS * POSG(IG)
+                    call SHAPEF_SIDE_2D(XI1, CSID, CP, SHAP_S, RI, R2, COSB, FJCB)
+                    RN   = RI(1) * COSB(1) + RI(2) * COSB(2)
+                    WJCB = 0.5 * DGS * FJCB * WEIT(IG) * RN
+                    if (NTU == 5) WJCB = WJCB * log(sqrt(R2))
+                    call EVAL_KE_2D(RI, R2, WJCB, 1, NTU, NCS, DUMMY_SHAP, PKERN)
+                end do
+                X_START = X_START + DGS
+            end do
+        end if
+
+    end subroutine CELL_BOUND_2D
+
+    !-------------------------------------------------------------------
+    !> @brief Evaluates the exact axisymmetric initial-stress kernels
+    !>        (multiplied by 2*pi*r_q * WJCB) for displacements (NTU = 4)
+    !>        and interior stresses (NTU = 5), subtracting the 2D strong
+    !>        O(1/rho^2) singularity at node NCS when NTU == 5 and NCS > 0.
+    !-------------------------------------------------------------------
+    subroutine EVAL_KE_AXI(CP, RI, R2, WJCB, NODD, NTU, NCS, SHAP, PKERN)
+        implicit none
+        integer, intent(in)    :: NODD, NTU, NCS
+        real,    intent(in)    :: CP(2), RI(2), R2, WJCB, SHAP(*)
+        real,    intent(inout) :: PKERN(6, NSIG * NODC)
+
+        integer :: ID, IP, NP, MP, KK, LL, II, JJ
+        real    :: RP, ZP, RQ, ZQ, W_VOL, AXIS_TOL, RP_EFF, XN1_LOC
+        real    :: UXX, UXY, UYX, UYY, TXX, TXY, TYX, TYY
+        real    :: UK(4), UE(4), TK(8), TE(8), AM, ELLIPK, ELLIPE
+        real    :: DUXXDR, DUXXDZ, DUXYDR, DUXYDZ, DUYXDR, DUYXDZ, DUYYDR, DUYYDZ
+        real    :: DTXXDR, DTXXDZ, DTXYDR, DTXYDZ, DTYXDR, DTYXDZ, DTYYDR, DTYYDZ
+        real    :: DT_DR(8), DT_DZ(8), T_VEC(8)
+        real    :: UR_RQ, UZ_RQ, DUR_DR_RQ, DUR_DZ_RQ, DUZ_DR_RQ, DUZ_DZ_RQ
+        real    :: E_AXI(2, 4), DE_DR(2, 4), DE_DZ(2, 4), S_AXI(4, 4), S_2D(4, 4)
+        real    :: E_RR, E_ZZ, E_RZ, E_TT, E_VOL, SHP_VOL
+        real    :: DZ_AX, ZZ_AX, XB_AX, XA_AX, XX_AX, P1_AX, P2_AX, P3_AX
+        real    :: R1, CONP, Z_DIR(2), TM1, TM2, VKE_2D(2, 2, 2, 2)
+
+        RP = CP(1)
+        ZP = CP(2)
+        RQ = CP(1) + RI(1)
+        ZQ = CP(2) + RI(2)
+
+        if (RQ <= 1.0e-30 .or. R2 <= 1.0e-30) return
+
+        W_VOL    = 2.0 * PI * RQ * WJCB
+        AXIS_TOL = 1.0e-12 * DMAX
+
+        ! Exact analytical limit for displacement kernel (NTU == 4) on symmetry axis r_p = 0
+        if (NTU == 4 .and. RP <= AXIS_TOL) then
+            DZ_AX = ZP - ZQ
+            ZZ_AX = DZ_AX * DZ_AX
+            XB_AX = sqrt(RQ * RQ + ZZ_AX)
+            if (XB_AX <= 1.0e-30) return
+
+            XA_AX = 1.0 / (8.0 * PI * PI * PR1)
+            XX_AX = PI * XA_AX / (XB_AX**3)
+            UZ_RQ = -XX_AX * DZ_AX
+            P1_AX =  XX_AX * DZ_AX * (2.0 + 2.0 * PR - 3.0 * ZZ_AX / (XB_AX * XB_AX))
+            P2_AX = -XX_AX * RQ    * (PR2 + 3.0 * ZZ_AX / (XB_AX * XB_AX))
+            P3_AX =  XX_AX * DZ_AX * (PR2 + 3.0 * ZZ_AX / (XB_AX * XB_AX))
+
+            E_AXI(1, 1:4) = 0.0
+            E_AXI(2, 1)   = PR1 * P1_AX - PR * P3_AX - PR * UZ_RQ
+            E_AXI(2, 2)   = P2_AX
+            E_AXI(2, 3)   = PR1 * P3_AX - PR * P1_AX - PR * UZ_RQ
+            E_AXI(2, 4)   = UZ_RQ
+
+            do ID = 1, NODD
+                IP      = NSIG * (ID - 1)
+                SHP_VOL = W_VOL * SHAP(ID)
+                do NP = 1, 4
+                    PKERN(1, IP + NP) = PKERN(1, IP + NP) + E_AXI(1, NP) * SHP_VOL
+                    PKERN(2, IP + NP) = PKERN(2, IP + NP) + E_AXI(2, NP) * SHP_VOL
+                end do
+            end do
+            return
+        end if
+
+        RP_EFF  = max(RP, 1.0e-6 * DMAX)
+        XN1_LOC = PR / PR2
+
+        ! Evaluate ring-load kernels with XMU = 0.5 so 2*XMU = 1 (normalized by 2*GE)
+        call KERAXI_AXI(0.5, PR, RP_EFF, ZP, RQ, ZQ, 1.0, 0.0, 0, 0, 0.0, &
+                        UXX, UXY, UYX, UYY, TXX, TXY, TYX, TYY, &
+                        UK, UE, TK, TE, AM, ELLIPK, ELLIPE)
+
+        T_VEC = TK * ELLIPK + TE * ELLIPE
+        UR_RQ = UXX / RQ
+        UZ_RQ = UYX / RQ
+
+        ! Ordering of NP = 1..4: 1 -> rr, 2 -> rz, 3 -> zz, 4 -> tt
+        E_AXI(1, 1) = PR1 * T_VEC(1) - PR * T_VEC(3) - PR * UR_RQ
+        E_AXI(1, 2) = T_VEC(2)
+        E_AXI(1, 3) = PR1 * T_VEC(3) - PR * T_VEC(1) - PR * UR_RQ
+        E_AXI(1, 4) = UR_RQ
+
+        E_AXI(2, 1) = PR1 * T_VEC(5) - PR * T_VEC(7) - PR * UZ_RQ
+        E_AXI(2, 2) = T_VEC(6)
+        E_AXI(2, 3) = PR1 * T_VEC(7) - PR * T_VEC(5) - PR * UZ_RQ
+        E_AXI(2, 4) = UZ_RQ
+
+        if (NTU == 4) then
+            do ID = 1, NODD
+                IP      = NSIG * (ID - 1)
+                SHP_VOL = W_VOL * SHAP(ID)
+                do NP = 1, 4
+                    PKERN(1, IP + NP) = PKERN(1, IP + NP) + E_AXI(1, NP) * SHP_VOL
+                    PKERN(2, IP + NP) = PKERN(2, IP + NP) + E_AXI(2, NP) * SHP_VOL
+                end do
+            end do
+            return
+        end if
+
+        ! NTU == 5: Differentiate w.r.t. source (RP_EFF, ZP) and apply 3D Hooke's law at p
+        call DIFFAX_AXI(0.5, PR, RP_EFF, ZP, RQ, ZQ, 1.0, 0.0, &
+                        UK, UE, TK, TE, AM, ELLIPK, ELLIPE, &
+                        DUXXDR, DUXXDZ, DUXYDR, DUXYDZ, DUYXDR, DUYXDZ, DUYYDR, DUYYDZ, &
+                        DTXXDR, DTXXDZ, DTXYDR, DTXYDZ, DTYXDR, DTYXDZ, DTYYDR, DTYYDZ, &
+                        DT_DR, DT_DZ)
+
+        DUR_DR_RQ = DUXXDR / RQ
+        DUR_DZ_RQ = DUXXDZ / RQ
+        DUZ_DR_RQ = DUYXDR / RQ
+        DUZ_DZ_RQ = DUYXDZ / RQ
+
+        DE_DR(1, 1) = PR1 * DT_DR(1) - PR * DT_DR(3) - PR * DUR_DR_RQ
+        DE_DR(1, 2) = DT_DR(2)
+        DE_DR(1, 3) = PR1 * DT_DR(3) - PR * DT_DR(1) - PR * DUR_DR_RQ
+        DE_DR(1, 4) = DUR_DR_RQ
+
+        DE_DZ(1, 1) = PR1 * DT_DZ(1) - PR * DT_DZ(3) - PR * DUR_DZ_RQ
+        DE_DZ(1, 2) = DT_DZ(2)
+        DE_DZ(1, 3) = PR1 * DT_DZ(3) - PR * DT_DZ(1) - PR * DUR_DZ_RQ
+        DE_DZ(1, 4) = DUR_DZ_RQ
+
+        DE_DR(2, 1) = PR1 * DT_DR(5) - PR * DT_DR(7) - PR * DUZ_DR_RQ
+        DE_DR(2, 2) = DT_DR(6)
+        DE_DR(2, 3) = PR1 * DT_DR(7) - PR * DT_DR(5) - PR * DUZ_DR_RQ
+        DE_DR(2, 4) = DUZ_DR_RQ
+
+        DE_DZ(2, 1) = PR1 * DT_DZ(5) - PR * DT_DZ(7) - PR * DUZ_DZ_RQ
+        DE_DZ(2, 2) = DT_DZ(6)
+        DE_DZ(2, 3) = PR1 * DT_DZ(7) - PR * DT_DZ(5) - PR * DUZ_DZ_RQ
+        DE_DZ(2, 4) = DUZ_DZ_RQ
+
+        do NP = 1, 4
+            E_RR  = DE_DR(1, NP)
+            E_ZZ  = DE_DZ(2, NP)
+            E_RZ  = 0.5 * (DE_DZ(1, NP) + DE_DR(2, NP))
+            E_TT  = E_AXI(1, NP) / RP_EFF
+            E_VOL = E_RR + E_ZZ + E_TT
+
+            S_AXI(1, NP) = E_RR + XN1_LOC * E_VOL ! rr
+            S_AXI(2, NP) = E_RZ                   ! rz
+            S_AXI(3, NP) = E_ZZ + XN1_LOC * E_VOL ! zz
+            S_AXI(4, NP) = E_TT + XN1_LOC * E_VOL ! tt
+        end do
+
+        if (NCS == 0 .or. RP <= AXIS_TOL) then
+            do ID = 1, NODD
+                IP      = NSIG * (ID - 1)
+                SHP_VOL = W_VOL * SHAP(ID)
+                do NP = 1, 4
+                    do MP = 1, 4
+                        PKERN(MP, IP + NP) = PKERN(MP, IP + NP) + S_AXI(MP, NP) * SHP_VOL
+                    end do
+                end do
+            end do
+        else
+            ! Singular cell (NCS > 0, RP > 0): subtract leading 2D O(1/rho^2) kernel at node NCS
+            S_2D  = 0.0
+            R1    = sqrt(R2)
+            CONP  = CON * WJCB / R1
+            Z_DIR = RI / R1
+
+            NP = 0
+            do KK = 1, 2
+                do LL = KK, 2
+                    NP = NP + 1
+                    MP = 0
+                    do II = 1, 2
+                        do JJ = II, 2
+                            MP  = MP + 1
+                            TM1 = PR2 * (DLT(II, KK) * DLT(JJ, LL) + DLT(II, LL) * DLT(JJ, KK) - &
+                                         DLT(II, JJ) * DLT(KK, LL) + 2.0 * DLT(II, JJ) * Z_DIR(KK) * Z_DIR(LL)) + &
+                                  2.0 * DLT(KK, LL) * Z_DIR(II) * Z_DIR(JJ)
+                            TM2 = 2.0 * PR * (DLT(II, KK) * Z_DIR(JJ) * Z_DIR(LL) + &
+                                              DLT(JJ, KK) * Z_DIR(II) * Z_DIR(LL) + &
+                                              DLT(II, LL) * Z_DIR(JJ) * Z_DIR(KK) + &
+                                              DLT(JJ, LL) * Z_DIR(II) * Z_DIR(KK)) - &
+                                  2.0 * GAM * Z_DIR(II) * Z_DIR(JJ) * Z_DIR(KK) * Z_DIR(LL)
+                            VKE_2D(II, JJ, KK, LL) = -(CONP / R1) * (TM1 + TM2)
+                            S_2D(MP, NP)           = VKE_2D(II, JJ, KK, LL)
+                        end do
+                    end do
+                    S_2D(4, NP) = PR * (VKE_2D(1, 1, KK, LL) + VKE_2D(2, 2, KK, LL))
+                end do
+            end do
+
+            do ID = 1, NODD
+                IP      = NSIG * (ID - 1)
+                SHP_VOL = W_VOL * SHAP(ID)
+                if (ID == NCS) then
+                    do NP = 1, 4
+                        do MP = 1, 4
+                            PKERN(MP, IP + NP) = PKERN(MP, IP + NP) + (S_AXI(MP, NP) * SHP_VOL - S_2D(MP, NP))
+                        end do
+                    end do
+                else
+                    do NP = 1, 4
+                        do MP = 1, 4
+                            PKERN(MP, IP + NP) = PKERN(MP, IP + NP) + S_AXI(MP, NP) * SHP_VOL
+                        end do
+                    end do
+                end if
+            end do
+        end if
+
+    end subroutine EVAL_KE_AXI
+
+    !-------------------------------------------------------------------
+    !> @brief Evaluates the 2D reference strong-singularity kernel
+    !>        E_ijkl^2D for CELL_BOUND_2D (singular cell side CPV term).
+    !-------------------------------------------------------------------
+    subroutine EVAL_KE_2D(RI, R2, WJCB, NODD, NTU, NCS, SHAP, PKERN)
+        implicit none
+        integer, intent(in)    :: NODD, NTU, NCS
+        real,    intent(in)    :: RI(2), R2, WJCB, SHAP(*)
+        real,    intent(inout) :: PKERN(6, NSIG * NODC)
+
+        integer :: K, L_IDX, I, J, ID, IP, NP, MP
+        real    :: R1, CONP, Z(2), VKE(2, 2, 2, 2), TM1, TM2, SHP
+
+        R1   = sqrt(R2)
+        CONP = CON * WJCB / R1
+        Z    = RI / R1
+        VKE  = 0.0
+
+        do K = 1, 2
+            do L_IDX = K, 2
+                do I = 1, 2
+                    do J = I, 2
+                        if (NTU == 4) then
+                            TM1 = PR2 * (DLT(I, K) * Z(L_IDX) + DLT(I, L_IDX) * Z(K)) - DLT(K, L_IDX) * Z(I)
+                            VKE(I, I, K, L_IDX) = CONP * (TM1 + 2.0 * Z(I) * Z(K) * Z(L_IDX))
+                            exit
+                        else
+                            TM1 = PR2 * (DLT(I, K) * DLT(J, L_IDX) + DLT(I, L_IDX) * DLT(J, K) - &
+                                         DLT(I, J) * DLT(K, L_IDX) + 2.0 * DLT(I, J) * Z(K) * Z(L_IDX)) + &
+                                  2.0 * DLT(K, L_IDX) * Z(I) * Z(J)
+                            TM2 = 2.0 * PR * (DLT(I, K) * Z(J) * Z(L_IDX) + DLT(J, K) * Z(I) * Z(L_IDX) + &
+                                              DLT(I, L_IDX) * Z(J) * Z(K) + DLT(J, L_IDX) * Z(I) * Z(K)) - &
+                                  2.0 * GAM * Z(I) * Z(J) * Z(K) * Z(L_IDX)
+                            VKE(I, J, K, L_IDX) = -(CONP / R1) * (TM1 + TM2)
+                        end if
+                    end do
+                end do
+            end do
+        end do
+
+        do ID = 1, NODD
+            if (NODD == 1) then
+                IP  = NSIG * (NCS - 1)
+                SHP = 1.0
+            else
+                IP  = NSIG * (ID - 1)
+                SHP = SHAP(ID)
+                if (ID == NCS) SHP = SHAP(ID) - 1.0
+            end if
+
+            NP = 0
+            do K = 1, 2
+                do L_IDX = K, 2
+                    NP = NP + 1
+                    MP = 0
+                    do I = 1, 2
+                        do J = I, 2
+                            MP = MP + 1
+                            PKERN(MP, IP + NP) = PKERN(MP, IP + NP) + VKE(I, J, K, L_IDX) * SHP
+                            if (NTU == 4) exit
+                        end do
+                    end do
+                    if (NSIG == 4 .and. NTU == 5) then
+                        PKERN(4, IP + NP) = PKERN(4, IP + NP) + &
+                                            PR * (VKE(1, 1, K, L_IDX) + VKE(2, 2, K, L_IDX)) * SHP
+                    end if
+                end do
+            end do
+        end do
+
+    end subroutine EVAL_KE_2D
+
+    !-------------------------------------------------------------------
+    !> @brief Determines Gauss integration order NGSP and number of
+    !>        sub-elements NSUB using Eqs. (4.28)-(4.32) of Gao & Davies.
+    !-------------------------------------------------------------------
+    pure subroutine CHOSEGP_1D(RLEVL, AL_IN, DISL_IN, NFLAG, MGAUS, NGSP, NSUB)
+        implicit none
+        real,    intent(in)  :: RLEVL, AL_IN, DISL_IN
+        integer, intent(in)  :: NFLAG, MGAUS
+        integer, intent(out) :: NGSP, NSUB
+
+        real :: PB, WFA, ALM, DISL, ALI
+
+        NSUB = 1
+        if (NAUTO > 0) then
+            NGSP = min(MGAUS, NAUTO)
+            return
+        end if
+
+        DISL = max(DISL_IN, 1.0e-12)
+        PB   = sqrt(RLEVL * 2.0 / 3.0 + 0.4)
+        WFA  = PB * log(abs(TOLGP) / 2.0)
+
+        if (TOLGP >= 0.0) then
+            ALM = AL_IN
+            if (ALM > 3.9 * DISL) ALM = 3.9 * DISL
+            NGSP = int(0.5 * WFA / log(ALM / DISL / 4.0))
+        else
+            NGSP = int(-WFA / 10.0 * ((8.0 / 3.0 * AL_IN / DISL)**(3.0 / 4.0) + 1.0))
+        end if
+
+        if (NGSP < 2) NGSP = 2
+
+        if (NFLAG == 1 .and. NAUTO < 0) then
+            if (NGSP > MGAUS) then
+                NGSP = MGAUS
+                ALI  = AL_IN
+                if (TOLGP < 0.0) ALI = 3.0 / 8.0 * DISL * (-10.0 * real(NGSP) / WFA - 1.0)**(4.0 / 3.0)
+                if (TOLGP > 0.0) ALI = 4.0 * DISL * (TOLGP / 2.0)**(0.5 * PB / real(NGSP))
+                NSUB = int(AL_IN / ALI + 0.95)
+                if (NSUB < 1) NSUB = 1
+                if (NSUB > 12) NSUB = 12
+            end if
+        else
+            if (NGSP > MGAUS) NGSP = MGAUS
+        end if
+    end subroutine CHOSEGP_1D
+
+    !-------------------------------------------------------------------
+    !> @brief Estimates minimum distance DISL from point CP to a 6-node
+    !>        quadratic triangle CK(2, 6).
+    !-------------------------------------------------------------------
+    pure subroutine MINDIST_TRI_2D(CK, CP, AVL, XIC, DISL)
+        implicit none
+        real, intent(in)  :: CK(2, 6), CP(2), AVL
+        real, intent(out) :: XIC(2), DISL
+
+        integer :: I, J, NGRID
+        real    :: L1, L2, SHAP(6), RI(2), R2, RM
+
+        NGRID = 6
+        DISL  = AVL * 1000.0
+        XIC   = [1.0 / 3.0, 1.0 / 3.0]
+
+        do I = 0, NGRID
+            L1 = real(I) / real(NGRID)
+            do J = 0, NGRID - I
+                L2 = real(J) / real(NGRID)
+                call SHAPEF_CELL_2D(6, [L1, L2], CK, CP, SHAP, RI, R2)
+                RM = sqrt(R2)
+                if (RM < DISL) then
+                    DISL = RM
+                    XIC  = [L1, L2]
+                end if
+            end do
+        end do
+    end subroutine MINDIST_TRI_2D
+
+    !-------------------------------------------------------------------
+    !> @brief Estimates minimum distance DISL from point CP to a 4- or
+    !>        8-node quadrilateral CF(2, NODE_IN) via Newton projection.
+    !-------------------------------------------------------------------
+    pure subroutine MINDIST_QUAD_2D(NODE_IN, CF, CP, AVL, XIC, DISL)
+        implicit none
+        integer, intent(in) :: NODE_IN
+        real, intent(in)    :: CF(2, NODE_IN), CP(2), AVL
+        real, intent(out)   :: XIC(2), DISL
+
+        integer :: ITER, I
+        real    :: TOLE, XI(2), RI(2), SHAP(NODE_IN), DN(2, NODE_IN), GD(2, 2), GDT(2, 2)
+        real    :: RQ2, RM, FJCB
+
+        TOLE = 1.0e-6
+        XI   = 0.0
+        DISL = AVL * 1000.0
+        XIC  = 0.0
+
+        do ITER = 1, 20
+            call SHAPEF_CELL_2D(NODE_IN, XI, CF, CP, SHAP, RI, RQ2)
+            RM = sqrt(RQ2)
+            if (abs(RM - DISL) / AVL < TOLE) return
+            if (RM < DISL) then
+                DISL = RM
+                XIC  = XI
+            else
+                return
+            end if
+
+            call DSHAPE_CELL_2D(NODE_IN, XI, CF, FJCB, DN, GD)
+            FJCB = GD(1, 1) * GD(2, 2) - GD(1, 2) * GD(2, 1)
+            if (abs(FJCB) < 1.0e-12) return
+            GDT(1, 1) =  GD(2, 2) / FJCB
+            GDT(2, 2) =  GD(1, 1) / FJCB
+            GDT(1, 2) = -GD(1, 2) / FJCB
+            GDT(2, 1) = -GD(2, 1) / FJCB
+
+            do I = 1, 2
+                XI(I) = XI(I) - (GDT(I, 1) * RI(1) + GDT(I, 2) * RI(2))
+                if (abs(XI(I)) > 1.0) XI(I) = sign(1.0, XI(I))
+            end do
+        end do
+    end subroutine MINDIST_QUAD_2D
+
+    !-------------------------------------------------------------------
+    !> @brief Returns 1D Gauss-Legendre points GP and weights GW for
+    !>        orders NGAUS = 2 to 10 (Gao & Davies BEMECH GAUSSV).
+    !-------------------------------------------------------------------
+    pure subroutine GAUSSV(NGAUS, GP, GW)
+        implicit none
+        integer, intent(in) :: NGAUS
+        real, intent(out)   :: GP(NGAUS), GW(NGAUS)
+        integer :: KGAUS, IGASH, JGASH
+
+        GP = 0.0
+        GW = 0.0
+
+        select case (NGAUS)
+        case (2)
+            GP(1) = -0.5773502691896258; GW(1) = 1.0000000000000000
+        case (3)
+            GP(1) = -0.7745966692414834; GP(2) = 0.0000000000000000
+            GW(1) =  0.5555555555555556; GW(2) = 0.8888888888888889
+        case (4)
+            GP(1) = -0.8611363115940526; GP(2) = -0.3399810435848563
+            GW(1) =  0.3478548451374539; GW(2) =  0.6521451548625461
+        case (5)
+            GP(1) = -0.9061798459386640; GP(2) = -0.5384693101056831; GP(3) = 0.0
+            GW(1) =  0.2369268850561891; GW(2) =  0.4786286704993665; GW(3) = 0.5688888888888889
+        case (6)
+            GP(1) = -0.9324695142031520; GP(2) = -0.6612093864662645; GP(3) = -0.2386191860831969
+            GW(1) =  0.1713244923791703; GW(2) =  0.3607615730481386; GW(3) =  0.4679139345726910
+        case (7)
+            GP(1) = -0.9491079123427585; GP(2) = -0.7415311855993944
+            GP(3) = -0.4058451513773972; GP(4) =  0.0000000000000000
+            GW(1) =  0.1294849661688697; GW(2) =  0.2797053914892767
+            GW(3) =  0.3818300505051189; GW(4) =  0.4179591836734694
+        case (8)
+            GP(1) = -0.9602898564975362; GP(2) = -0.7966664774136267
+            GP(3) = -0.5255324099163290; GP(4) = -0.1834346424956498
+            GW(1) =  0.1012285362903763; GW(2) =  0.2223810344533745
+            GW(3) =  0.3137066458778873; GW(4) =  0.3626837833783620
+        case (9)
+            GP(1) = -0.9681602395076261; GP(2) = -0.8360311073266358
+            GP(3) = -0.6133714327005904; GP(4) = -0.3242534234038089; GP(5) = 0.0
+            GW(1) =  0.0812743883615744; GW(2) =  0.1806481606948574
+            GW(3) =  0.2606106964029355; GW(4) =  0.3123470770400028; GW(5) = 0.3302393550012598
+        case (10)
+            GP(1) = -0.9739065285171717; GP(2) = -0.8650633666889845
+            GP(3) = -0.6794095682990244; GP(4) = -0.4333953941292472; GP(5) = -0.1488743389816312
+            GW(1) =  0.0666713443086881; GW(2) =  0.1494513491505806
+            GW(3) =  0.2190863625159820; GW(4) =  0.2692667193099963; GW(5) =  0.2955242247147529
+        end select
+
+        KGAUS = NGAUS / 2
+        do IGASH = 1, KGAUS
+            JGASH     = NGAUS + 1 - IGASH
+            GP(JGASH) = -GP(IGASH)
+            GW(JGASH) =  GW(IGASH)
+        end do
+    end subroutine GAUSSV
+
+    !===================================================================
+    ! STEP 5: AXISYMMETRIC INCREMENTAL-ITERATIVE ELASTOPLASTIC SOLVER
+    !===================================================================
+
+    !-------------------------------------------------------------------
+    !> @brief Solves the axisymmetric non-linear elastoplastic system of
+    !>        equations by incremental plastic-multiplier iteration
+    !>        (Gao & Davies BEMECH Ch. 10, NL_SOLVE).
+    !-------------------------------------------------------------------
+    subroutine NL_SOLVE()
+        implicit none
+        integer :: IP, I, INCRD, EL, NODE_LOC, NO_GLOB, DIR, J, COL_G, COL_H, K
+        integer :: FIRST_DOF_LOC(NN)
+        real    :: EFSIG, YIELD, DUMMY_DF(NSIG), TOL, FMULT, FSUM, FSCAL, WOVER, CH
+        real    :: STRES_TOT(NSIG), EQSTR
+        real, allocatable :: YC_B(:), YC_U(:), YE_0(:,:), DFI_ORIG(:)
+
+        write(*, '(/10X, "Solving Axisymmetric Non-Linear Elastoplastic System Equations...")')
+
+        ! Save original prescribed boundary condition vector DFI_ORIG before plastic updates
+        allocate(DFI_ORIG(NCOL_G))
+        DFI_ORIG = 0.0
+        do EL = 1, NE
+            do NODE_LOC = 1, 3
+                NO_GLOB = CONEC(EL, NODE_LOC)
+                do DIR = 1, 2
+                    J     = 2 * NODE_LOC - 2 + DIR
+                    COL_G = 6 * EL - 6 + J
+                    COL_H = 2 * NO_GLOB - 2 + DIR
+                    if (KODE(COL_G) <= 0) then
+                        DFI_ORIG(COL_G) = FI(COL_H)
+                    else
+                        DFI_ORIG(COL_G) = DFI(COL_G)
+                    end if
+                end do
+            end do
+        end do
+
+        ! 1. Find maximum equivalent elastic stress across all NTP nodes
+        EFSIG = 0.0
+        do IP = 1, NTP
+            call PL_FLOW(ESTRS(:, IP), YIELD, DUMMY_DF, 0)
+            if (EFSIG < YIELD) EFSIG = YIELD
+        end do
+
+        write(IPR, 10) 2.0 * GE * UNIAX, 2.0 * GE * EFSIG
+        write(*,   10) 2.0 * GE * UNIAX, 2.0 * GE * EFSIG
+10      format(/2X, 'STRESS LIMIT == ', 1PE13.6, 5X, 'MAXIMUM EQU. STRESS == ', 1PE13.6)
+
+        if (EFSIG <= UNIAX) then
+            write(*,   '(/10X, "All nodes are in elastic state (EFSIG <= UNIAX).")')
+            write(IPR, '(/2X, "ALL NODES ARE IN ELASTIC STATE.")')
+            deallocate(DFI_ORIG)
+            return
+        end if
+
+        ! 2. Determine number of load increments
+        INCRD = 6 * int(sqrt(40.0 * (EFSIG / UNIAX - 1.0) + 1.0))
+        write(IPR, '(/7X, "DEFAULT INCREMENT == ", I5)') INCRD
+        if (NINCS == 0) NINCS = INCRD
+        write(IPR, '(7X, "ACTUAL INCREMENTS == ", I5)') NINCS
+
+        TOL   = 0.001 * UNIAX
+        FMULT = 1.0
+        FSUM  = 1.0
+        FSCAL = UNIAX / EFSIG
+
+        do I = 1, iabs(NINCS) - 1
+            FMULT = FMULT * FINCR
+            FSUM  = FSUM + FMULT
+        end do
+        WOVER = (1.0 - FSCAL) / FSUM
+
+        ! Store first post-yield load increment elastic response
+        allocate(YC_B(NN), YC_U(max(1, 2 * L)), YE_0(NSIG, NTP))
+        YC_B = X_B * WOVER
+        YC_U = 0.0
+        if (L > 0) YC_U(1:2*L) = DSOL(1:2*L) * WOVER
+        YE_0 = ESTRS * WOVER
+
+        ! Scale state to initial yield load factor FSCAL
+        X_B = X_B * FSCAL
+        if (L > 0) DSOL(1:2*L) = DSOL(1:2*L) * FSCAL
+        ESTRS = ESTRS * FSCAL
+
+        ! 3. Form coupled plastic influence matrices AC_MAT, EUI_MAT, E_MAT
+        call FORM_PLASTIC_MATRICES()
+
+        ! 4. Incremental-iterative plastic multiplier loop
+        call P_M_ITER(TOL, FSCAL, WOVER, YC_B, YC_U, YE_0)
+
+        ! 5. Reconstruct final boundary displacements FI and tractions DFI from X_B
+        FI(1:NN)      = X_B(1:NN)
+        DFI(1:NCOL_G) = DFI_ORIG(1:NCOL_G)
+        FIRST_DOF_LOC = 0
+        do EL = 1, NE
+            do NODE_LOC = 1, 3
+                NO_GLOB = CONEC(EL, NODE_LOC)
+                do DIR = 1, 2
+                    J     = 2 * NODE_LOC - 2 + DIR
+                    COL_G = 6 * EL - 6 + J
+                    COL_H = 2 * NO_GLOB - 2 + DIR
+                    if (KODE(COL_G) <= 0) then
+                        if (FIRST_DOF_LOC(COL_H) == 0) then
+                            FIRST_DOF_LOC(COL_H) = COL_G
+                            CH         = FI(COL_H) * GE
+                            FI(COL_H)  = DFI(COL_G)
+                            DFI(COL_G) = CH
+                        else
+                            DFI(COL_G) = DFI(FIRST_DOF_LOC(COL_H))
+                        end if
+                    end if
+                end do
+            end do
+        end do
+
+        ! 6. Store final physical stresses [sigma_rr, sigma_zz, sigma_rz, sigma_tt] & sigma_vm
+        do I = 1, N
+            STRES_TOT    = (ESTRS(:, I) + BACKS(:, I)) * (2.0 * GE)
+            SBOU(I, 1:4) = STRES_TOT(1:4)
+            call PL_FLOW(ESTRS(:, I) + BACKS(:, I), EQSTR, DUMMY_DF, 0)
+            SBOU(I, 5)   = EQSTR * (2.0 * GE)
+        end do
+
+        do K = 1, L
+            IP            = N + K
+            STRES_TOT     = (ESTRS(:, IP) + BACKS(:, IP)) * (2.0 * GE)
+            SSOL(4*K - 3) = STRES_TOT(1)
+            SSOL(4*K - 2) = STRES_TOT(2)
+            SSOL(4*K - 1) = STRES_TOT(3)
+            SSOL(4*K)     = STRES_TOT(4)
+            call PL_FLOW(ESTRS(:, IP) + BACKS(:, IP), EQSTR, DUMMY_DF, 0)
+            SVM_INT(K)    = EQSTR * (2.0 * GE)
+        end do
+
+        deallocate(YC_B, YC_U, YE_0, DFI_ORIG)
+    end subroutine NL_SOLVE
+
+    !-------------------------------------------------------------------
+    !> @brief Forms AC_MAT = AB_MAT^-1 * EB_MAT,
+    !>        EUI_MAT = EU_MAT + AU_MAT * AC_MAT, and
+    !>        E_MAT   = ESIG_MAT + ASIG_MAT * AC_MAT.
+    !-------------------------------------------------------------------
+    subroutine FORM_PLASTIC_MATRICES()
+        implicit none
+
+        AC_MAT = EB_MAT
+        call SLNPD_MULTI(AB_MAT, AC_MAT, NN, NTSF, IPR)
+
+        if (L > 0) then
+            EUI_MAT = EU_MAT + matmul(AU_MAT, AC_MAT)
+        end if
+
+        E_MAT = ESIG_MAT + matmul(ASIG_MAT, AC_MAT)
+    end subroutine FORM_PLASTIC_MATRICES
+
+    !-------------------------------------------------------------------
+    !> @brief Incremental-iterative plastic multiplier solver (P_M_ITER).
+    !-------------------------------------------------------------------
+    subroutine P_M_ITER(TOL, FSCAL, WOVER, YC_B, YC_U, YE_0)
+        implicit none
+        real, intent(in)    :: TOL, WOVER, YC_B(NN), YC_U(*), YE_0(NSIG, NTP)
+        real, intent(inout) :: FSCAL
+
+        integer :: INCRS, IP, JP, I, J, ITER, NLAMD, IL, JL, J0
+        real    :: FMULT, YIELD, PRER, PSI, HEPSI, CLAMD, RNORM, RERR, D_DET
+        real    :: EQUP2, DPLAS, CBACK, SS
+        real, allocatable :: YE(:,:), DLAMD(:), A_LAMD(:,:), DF_ALL(:,:), PSI_ALL(:), HEPSI_ALL(:)
+
+        allocate(YE(NSIG, NTP), DLAMD(NTP), DF_ALL(NSIG, NTP), PSI_ALL(NTP), HEPSI_ALL(NTP))
+        FMULT = 1.0
+
+        do INCRS = 1, iabs(NINCS)
+            FSCAL = FSCAL + WOVER * FMULT
+
+            ! Scale trial stress to yield surface and identify yielding nodes
+            call SIG_SCALE(TOL, FMULT, YC_B, YC_U, YE_0, YE, NLAMD)
+
+            if (NLAMD > 0) then
+                allocate(A_LAMD(NLAMD, NLAMD + 1))
+                DLAMD(1:NLAMD) = 0.0
+
+                do IP = 1, NTP
+                    call PL_FLOW(ESTRS(:, IP), YIELD, DFDS(:, IP), 1)
+                    ESTRS(:, IP) = ESTRS(:, IP) + YE(:, IP)
+                end do
+
+                PRER = 1.0e20
+                do ITER = 1, iabs(MITER)
+                    A_LAMD = 0.0
+
+                    ! Precompute [D_e]{df/dsigma}, PSI, and HEPSI for all yielded nodes
+                    do JP = 1, NTP
+                        if (NNOD(JP) == 0) cycle
+                        call DF_MATRX(DFDS(:, JP), DF_ALL(:, JP), PSI_ALL(JP), HEPSI_ALL(JP))
+                    end do
+
+                    do IP = 1, NTP
+                        IL = NNOD(IP)
+                        if (IL == 0) cycle
+
+                        PSI   = PSI_ALL(IP)
+                        HEPSI = HEPSI_ALL(IP)
+                        CLAMD = 1.0 - HARDS * HEPSI / PSI
+
+                        do I = 1, NSIG
+                            A_LAMD(IL, NLAMD + 1) = A_LAMD(IL, NLAMD + 1) + &
+                                                    RE(I) * DFDS(I, IP) * YE(I, IP) / PSI
+                        end do
+
+                        do JP = 1, NTP
+                            JL = NNOD(JP)
+                            if (JL == 0) cycle
+                            J0 = NSIG * (JP - 1)
+                            do I = 1, NSIG
+                                do J = 1, NSIG
+                                    A_LAMD(IL, JL) = A_LAMD(IL, JL) - &
+                                        (RE(I) * DFDS(I, IP) / PSI) * E_MAT(NSIG*(IP-1)+I, J0+J) * DF_ALL(J, JP)
+                                end do
+                            end do
+                        end do
+
+                        A_LAMD(IL, IL) = 1.0 - CLAMD + A_LAMD(IL, IL)
+                    end do
+
+                    ! Check residual norm convergence
+                    RNORM = 0.0
+                    do IP = 1, NLAMD
+                        SS = A_LAMD(IP, NLAMD + 1)
+                        do JP = 1, NLAMD
+                            SS = SS - A_LAMD(IP, JP) * DLAMD(JP)
+                        end do
+                        A_LAMD(IP, NLAMD + 1) = SS
+                        RNORM = RNORM + SS * SS
+                    end do
+
+                    RERR = sqrt(RNORM) / UNIAX
+                    write(*,   95) RERR, NLAMD, ITER, INCRS
+                    write(IPR, 95) RERR, NLAMD, ITER, INCRS
+                    if (RERR < TOLER) exit
+                    if (RERR > 10.0 * PRER .and. RERR > 1.0) then
+                        write(*,   65)
+                        write(IPR, 65)
+                        exit
+                    end if
+                    PRER = RERR
+
+                    ! Solve A_LAMD(1:NLAMD, 1:NLAMD) * DELTA_LAMD = A_LAMD(1:NLAMD, NLAMD+1)
+                    call SLNPD(A_LAMD(1:NLAMD, 1:NLAMD), A_LAMD(1:NLAMD, NLAMD + 1), &
+                               D_DET, NLAMD, NLAMD, IPR)
+
+                    ! Update plastic multipliers, boundary unknowns, internal displacements, and stresses
+                    DLAMD(1:NLAMD) = DLAMD(1:NLAMD) + A_LAMD(1:NLAMD, NLAMD + 1)
+                    call UPDATEV(NLAMD, A_LAMD(1:NLAMD, NLAMD + 1))
+
+                    do IP = 1, NTP
+                        call PL_FLOW(ESTRS(:, IP), YIELD, DFDS(:, IP), 1)
+                    end do
+                end do
+
+                ! Update equivalent plastic strain, kinematic back-stress, and effective stress
+                do IP = 1, NTP
+                    if (NNOD(IP) == 0) cycle
+                    if (DLAMD(NNOD(IP)) <= 0.0) cycle
+                    EQUP2 = 0.0
+                    do I = 1, NSIG
+                        EQUP2 = EQUP2 + RE(I) * DFDS(I, IP) * DFDS(I, IP)
+                    end do
+                    DPLAS        = CEQP * sqrt(EQUP2) * DLAMD(NNOD(IP))
+                    EPSTN(IP)    = EPSTN(IP) + DPLAS
+                    CBACK        = DPLAS * HARDK / (UNIAX + HARDI * EPSTN(IP))
+                    BACKS(:, IP) = BACKS(:, IP) + CBACK * ESTRS(:, IP)
+                    ESTRS(:, IP) = ESTRS(:, IP) - CBACK * ESTRS(:, IP)
+                end do
+
+                deallocate(A_LAMD)
+            end if
+
+            FMULT = FMULT * FINCR
+        end do
+
+        deallocate(YE, DLAMD, DF_ALL, PSI_ALL, HEPSI_ALL)
+65      format(//, ' ** WARNING: CURRENT INCREMENT VARIATION IS LARGE **', /)
+95      format(5X, 'RERR ==', 1PE14.6, ',  NYIELD ==', I4, ',  ITER ==', I3, ',  INCREM == ', I3)
+    end subroutine P_M_ITER
+
+    !-------------------------------------------------------------------
+    !> @brief Scales trial elastic stress to yield surface and determines
+    !>        excess plastic stress load YE (SIG_SCALE).
+    !-------------------------------------------------------------------
+    subroutine SIG_SCALE(TOL, FMULT, YC_B, YC_U, YE_0, YE, NLAMD)
+        implicit none
+        real,    intent(in)  :: TOL, FMULT, YC_B(NN), YC_U(*), YE_0(NSIG, NTP)
+        real,    intent(out) :: YE(NSIG, NTP)
+        integer, intent(out) :: NLAMD
+
+        integer :: IP
+        real    :: ROVER, SIGY, YILD0, YIELD, SIGMT(NSIG), FGRAD(NSIG)
+
+        NLAMD = 0
+        X_B   = X_B + YC_B * FMULT
+        if (L > 0) DSOL(1:2*L) = DSOL(1:2*L) + YC_U(1:2*L) * FMULT
+
+        do IP = 1, NTP
+            NNOD(IP) = 0
+            ROVER    = 1.0
+            SIGMT    = ESTRS(:, IP) + YE_0(:, IP) * FMULT
+            SIGY     = UNIAX + HARDI * EPSTN(IP)
+
+            call PL_FLOW(ESTRS(:, IP), YILD0, FGRAD, 0)
+            call PL_FLOW(SIGMT,        YIELD, FGRAD, 0)
+
+            if (YIELD <= SIGY) then
+                ROVER = 0.0
+            else
+                if (YILD0 < SIGY - TOL) then
+                    call SIGCROSS(ESTRS(:, IP), SIGMT, SIGY, YILD0, YIELD, ROVER)
+                end if
+                NLAMD    = NLAMD + 1
+                NNOD(IP) = NLAMD
+            end if
+
+            ESTRS(:, IP) = ESTRS(:, IP) + YE_0(:, IP) * FMULT * (1.0 - ROVER)
+            YE(:, IP)    = YE_0(:, IP)  * FMULT * ROVER
+        end do
+    end subroutine SIG_SCALE
+
+    !-------------------------------------------------------------------
+    !> @brief Finds yield surface crossing factor ALFA and overload
+    !>        factor ROVER = 1 - ALFA via Newton iteration (SIGCROSS).
+    !-------------------------------------------------------------------
+    subroutine SIGCROSS(SIGMN, SIGMT, SIGY, YILD0, YIELD_IN, ROVER)
+        implicit none
+        real, intent(in)  :: SIGMN(NSIG), SIGMT(NSIG), SIGY, YILD0, YIELD_IN
+        real, intent(out) :: ROVER
+
+        integer :: ITER, I
+        real    :: TOLE, ALFAP, ALFAC, RESF, RESFC, YIELD, EQ
+        real    :: SIGMA(NSIG), FGRAD(NSIG)
+
+        TOLE  = 1.0e-5 * SIGY
+        YIELD = YIELD_IN
+        ALFAP = (SIGY - YILD0) / (YIELD - YILD0)
+        ALFAC = ALFAP
+        RESF  = abs(YIELD - SIGY)
+
+        do ITER = 1, 10
+            SIGMA = SIGMN + ALFAC * (SIGMT - SIGMN)
+            call PL_FLOW(SIGMA, YIELD, FGRAD, 1)
+            RESFC = YIELD - SIGY
+            if (abs(RESFC) < TOLE) then
+                ROVER = 1.0 - ALFAC
+                return
+            end if
+            if (abs(RESFC) < RESF) then
+                ALFAP = ALFAC
+                RESF  = abs(RESFC)
+            end if
+            EQ = 0.0
+            do I = 1, NSIG
+                EQ = EQ + RE(I) * FGRAD(I) * (SIGMT(I) - SIGMN(I))
+            end do
+            if (abs(EQ) > 1.0e-30) ALFAC = ALFAC - RESFC / EQ
+        end do
+
+        ALFAC = ALFAP
+        ROVER = 1.0 - ALFAC
+    end subroutine SIGCROSS
+
+    !-------------------------------------------------------------------
+    !> @brief Evaluates equivalent stress YIELD and yield function
+    !>        derivatives DFDS_OUT for 3D axisymmetric stress states
+    !>        [sigma_rr, sigma_zz, sigma_rz, sigma_tt] (PL_FLOW).
+    !-------------------------------------------------------------------
+    subroutine PL_FLOW(SIGMA, YIELD, DFDS_OUT, NFL)
+        implicit none
+        real,    intent(in)  :: SIGMA(NSIG)
+        real,    intent(out) :: YIELD, DFDS_OUT(NSIG)
+        integer, intent(in)  :: NFL
+
+        integer :: I, J, K, IDX
+        real    :: SMEAN, DEVIA(3, 3), VARJ2, VARJ3, SQUJ2, SINT3, THETA, SNPHI
+
+        DEVIA    = 0.0
+        DFDS_OUT = 0.0
+        YIELD    = 0.0
+
+        SMEAN = (SIGMA(1) + SIGMA(2) + SIGMA(4)) / 3.0
+
+        IDX = 0
+        do I = 1, 2
+            do J = 1, 2
+                IDX = IDX + 1
+                DEVIA(I, J) = SIGMA(INY(IDX)) - SMEAN * DLT(I, J)
+            end do
+        end do
+        DEVIA(3, 3) = SIGMA(4) - SMEAN
+
+        VARJ2 = 0.0
+        VARJ3 = 0.0
+        do I = 1, 2
+            do J = 1, 2
+                VARJ2 = VARJ2 + 0.5 * DEVIA(I, J) * DEVIA(I, J)
+                do K = 1, 2
+                    VARJ3 = VARJ3 + DEVIA(I, J) * DEVIA(J, K) * DEVIA(K, I) / 3.0
+                end do
+            end do
+        end do
+        VARJ2 = VARJ2 + 0.5 * DEVIA(3, 3) * DEVIA(3, 3)
+        VARJ3 = VARJ3 + (DEVIA(3, 3)**3) / 3.0
+
+        SQUJ2 = sqrt(VARJ2)
+        if (SQUJ2 < 1.0e-12 * UNIAX) then
+            SINT3 = 0.0
+        else
+            SINT3 = -3.0 * ROOT3 * VARJ3 / (2.0 * VARJ2 * SQUJ2)
+            if (abs(SINT3) > 1.0) SINT3 = sign(1.0, SINT3)
+        end if
+        THETA = asin(SINT3) / 3.0
+
+        select case (NCRIT)
+        case (1) ! Tresca
+            YIELD = 2.0 * cos(THETA) * SQUJ2
+        case (2) ! von Mises
+            YIELD = ROOT3 * SQUJ2
+        case (3) ! Mohr-Coulomb
+            SNPHI = sin(FRICT)
+            YIELD = (SMEAN * SNPHI + SQUJ2 * (cos(THETA) - sin(THETA) * SNPHI / ROOT3)) / CEQS
+        case (4) ! Drucker-Prager
+            YIELD = (ALFA * 3.0 * SMEAN + SQUJ2) / CEQS
+        end select
+
+        if (NFL == 0) return
+        call DF_DSIG(SQUJ2, THETA, VARJ2, DEVIA, DFDS_OUT)
+    end subroutine PL_FLOW
+
+    !-------------------------------------------------------------------
+    !> @brief Evaluates derivatives of the yield function df/d(sigma_ij)
+    !>        for Tresca, von Mises, Mohr-Coulomb, and Drucker-Prager
+    !>        criteria (DF_DSIG, with deviatoric dJ3/dsigma trace fixed).
+    !-------------------------------------------------------------------
+    subroutine DF_DSIG(SQUJ2, THETA, VARJ2, DEVIA, DFDS_OUT)
+        implicit none
+        real, intent(in)  :: SQUJ2, THETA, VARJ2, DEVIA(3, 3)
+        real, intent(out) :: DFDS_OUT(NSIG)
+
+        integer :: I, J, K, L_IDX, M
+        real    :: CONS1, CONS2, CONS3, TANTH, TANT3, SINTH, COSTH, COST3, ABTHE
+        real    :: VECA1(4), VECA2(4), VECA3(4)
+
+        CONS1 = 0.0
+        if (NCRIT == 3) CONS1 = sin(FRICT) / 3.0
+        if (NCRIT == 4) CONS1 = ALFA
+
+        VECA1(1) = 1.0
+        VECA1(2) = 1.0
+        VECA1(3) = 0.0
+        VECA1(4) = 1.0
+
+        if (SQUJ2 < 1.0e-12 * UNIAX) then
+            DFDS_OUT(1:NSIG) = (CONS1 / CEQS) * VECA1(1:NSIG)
+            return
+        end if
+
+        TANTH = tan(THETA)
+        TANT3 = tan(3.0 * THETA)
+        SINTH = sin(THETA)
+        COSTH = cos(THETA)
+        COST3 = cos(3.0 * THETA)
+
+        L_IDX = 0
+        do I = 1, 2
+            do J = I, 2
+                L_IDX    = L_IDX + 1
+                M        = INX(L_IDX)
+                VECA2(M) = DEVIA(I, J) / (2.0 * SQUJ2)
+                VECA3(M) = -VARJ2 * DLT(I, J) * (2.0 / 3.0)
+                do K = 1, 2
+                    VECA3(M) = VECA3(M) + DEVIA(I, K) * DEVIA(K, J)
+                end do
+            end do
+        end do
+        VECA2(4) = DEVIA(3, 3) / (2.0 * SQUJ2)
+        VECA3(4) = DEVIA(3, 3) * DEVIA(3, 3) - VARJ2 * (2.0 / 3.0)
+
+        CONS2 = 0.0
+        CONS3 = 0.0
+        ABTHE = abs(THETA * (180.0 / PI))
+
+        select case (NCRIT)
+        case (1) ! Tresca
+            if (ABTHE < 29.0) then
+                CONS2 = 2.0 * (COSTH + SINTH * TANT3)
+                CONS3 = ROOT3 * SINTH / (VARJ2 * COST3)
+            else
+                CONS2 = ROOT3
+            end if
+        case (2) ! von Mises
+            CONS2 = ROOT3
+        case (3) ! Mohr-Coulomb
+            if (ABTHE < 29.0) then
+                CONS2 = COSTH * (1.0 + TANTH * TANT3 + CONS1 * (TANT3 - TANTH) * ROOT3)
+                CONS3 = (ROOT3 * SINTH + 3.0 * CONS1 * COSTH) / (2.0 * VARJ2 * COST3)
+            else
+                CONS2 = 0.5 * ROOT3 * (1.0 - sign(1.0, THETA) * CONS1)
+            end if
+        case (4) ! Drucker-Prager
+            CONS2 = 1.0
+        end select
+
+        if (NCRIT > 2) then
+            CONS1 = CONS1 / CEQS
+            CONS2 = CONS2 / CEQS
+            CONS3 = CONS3 / CEQS
+        end if
+
+        do I = 1, NSIG
+            DFDS_OUT(I) = CONS1 * VECA1(I) + CONS2 * VECA2(I) + CONS3 * VECA3(I)
+        end do
+    end subroutine DF_DSIG
+
+    !-------------------------------------------------------------------
+    !> @brief Computes normalized elastic-plastic operator [D_e]{df/dsigma}
+    !>        stored in DF_OUT, PSI, and HEPSI (DF_MATRX, Eqs. 10.6 & 7.68).
+    !-------------------------------------------------------------------
+    subroutine DF_MATRX(DFDS_IN, DF_OUT, PSI, HEPSI)
+        implicit none
+        real, intent(in)  :: DFDS_IN(NSIG)
+        real, intent(out) :: DF_OUT(NSIG), PSI, HEPSI
+
+        integer :: I, J, L_IDX
+        real    :: AVKK, EQUP2
+
+        AVKK = DFDS_IN(1) + DFDS_IN(2) + DFDS_IN(4)
+
+        L_IDX = 0
+        do I = 1, 2
+            do J = I, 2
+                L_IDX = L_IDX + 1
+                DF_OUT(INX(L_IDX)) = CLAME * DLT(I, J) * AVKK + DFDS_IN(INX(L_IDX))
+            end do
+        end do
+        DF_OUT(4) = CLAME * AVKK + DFDS_IN(4)
+
+        PSI   = 0.0
+        EQUP2 = 0.0
+        do I = 1, NSIG
+            EQUP2 = EQUP2 + RE(I) * DFDS_IN(I) * DFDS_IN(I)
+            PSI   = PSI   + RE(I) * DFDS_IN(I) * DF_OUT(I)
+        end do
+        HEPSI = CEQP * sqrt(EQUP2)
+        PSI   = PSI + HARDS * HEPSI
+    end subroutine DF_MATRX
+
+    !-------------------------------------------------------------------
+    !> @brief Updates boundary unknowns X_B, interior displacements DSOL,
+    !>        and normalized stresses ESTRS using plastic multiplier
+    !>        increments DELTA_LAMD (UPDATEV).
+    !-------------------------------------------------------------------
+    subroutine UPDATEV(NLAMD, DELTA_LAMD)
+        implicit none
+        integer, intent(in) :: NLAMD
+        real,    intent(in) :: DELTA_LAMD(NLAMD)
+
+        integer :: I, J, IP, JP, J0
+        real    :: PSI, HEPSI, DF_JP(NSIG), S_VEC(NSIG), SS
+        real    :: D_SIGP(NTSF)
+
+        ! 1. Assemble normalized plastic stress increment vector D_SIGP(1:NTSF)
+        D_SIGP = 0.0
+        do JP = 1, NTP
+            if (NNOD(JP) == 0) cycle
+            call DF_MATRX(DFDS(:, JP), DF_JP, PSI, HEPSI)
+            J0 = NSIG * (JP - 1)
+            do J = 1, NSIG
+                D_SIGP(J0 + J) = DF_JP(J) * DELTA_LAMD(NNOD(JP))
+            end do
+        end do
+
+        ! 2. Update boundary unknowns X_B = X_B + AC_MAT * D_SIGP
+        do I = 1, NN
+            SS = X_B(I)
+            do J = 1, NTSF
+                SS = SS + AC_MAT(I, J) * D_SIGP(J)
+            end do
+            X_B(I) = SS
+        end do
+
+        ! 3. Update interior displacements DSOL = DSOL + EUI_MAT * D_SIGP
+        if (L > 0) then
+            do I = 1, 2 * L
+                SS = DSOL(I)
+                do J = 1, NTSF
+                    SS = SS + EUI_MAT(I, J) * D_SIGP(J)
+                end do
+                DSOL(I) = SS
+            end do
+        end if
+
+        ! 4. Update normalized total/effective stresses ESTRS = ESTRS + E_MAT * D_SIGP
+        do IP = 1, NTP
+            S_VEC = ESTRS(:, IP)
+            do I = 1, NSIG
+                do J = 1, NTSF
+                    S_VEC(I) = S_VEC(I) + E_MAT(NSIG * (IP - 1) + I, J) * D_SIGP(J)
+                end do
+            end do
+            ESTRS(:, IP) = S_VEC
+        end do
+    end subroutine UPDATEV
 
 end module assembly_mod

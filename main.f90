@@ -50,10 +50,16 @@ program BEM_AXIS_EP
     ! 4. Compute elastic displacements, stresses, and coupling matrices at boundary & interior
     call INTEREQ()
 
-    ! 5. Print results at boundary nodes and internal points
+    ! 5. Assemble axisymmetric initial-stress cell matrices and solve elastoplasticity
+    if (NCELL > 0) then
+        call NL_COEFS()
+        call NL_SOLVE()
+    end if
+
+    ! 6. Print results at boundary nodes and internal points
     call OUTPTEQ()
 
-    ! 6. Deallocate dynamic memory and close files
+    ! 7. Deallocate dynamic memory and close files
     call deallocate_arrays()
 
     close(INP)
