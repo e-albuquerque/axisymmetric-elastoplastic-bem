@@ -1,5 +1,4 @@
 import os
-import subprocess
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
@@ -457,12 +456,12 @@ def show_geometry(coord, rplot, zplot, elem, cells_conn, type_bcs, val_bcs, save
 
     ax.set_aspect("equal")
     ax.set_xlim(r_min - 0.18 * max_delta, r_max + 0.15 * max_delta)
-    ax.set_ylim(z_min - 0.15 * max_delta, z_max + 0.15 * max_delta)
+    ax.set_ylim(z_min - 0.15 * max_delta, z_max + 0.24 * max_delta)
     ax.set_xlabel('Radial Coordinate $r$ (m)')
     ax.set_ylabel('Axial Coordinate $z$ (m)')
     cell_label = 'QUAD8' if cells_conn.shape[1] == 8 else 'TRIANGLE6'
     ax.set_title(f'Axisymmetric Meridian Mesh ({cell_label}) & Boundary Conditions')
-    ax.legend(loc='upper right', fontsize=8)
+    ax.legend(loc='upper center', ncol=4, fontsize=8.5, framealpha=0.95)
 
     plt.savefig(save_path, dpi=300, bbox_inches='tight')
     print(f"Geometry plot saved to '{save_path}'.")

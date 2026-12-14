@@ -5,11 +5,12 @@
 FC      = gfortran
 FFLAGS  = -fopenmp -O3 -fdefault-real-8 -Wall -Wextra
 LIBS    = -llapack -lblas
-TARGET  = bem_axis_ep.exe
 
 ifeq ($(OS),Windows_NT)
+    TARGET  = bem_axis_ep.exe
     LDFLAGS = -static
 else
+    TARGET  = bem_axis_ep
     LDFLAGS =
 endif
 

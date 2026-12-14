@@ -246,9 +246,7 @@ def compute_cylinder_elastoplastic_solution(coords, E, nu, sigma_y, a=1.0, b=1.5
         r_pl = r[mask_pl]
         sr_pl = -p_c - 2.0 * tau_y * np.log(c_radius / r_pl)
         st_pl = sr_pl + 2.0 * tau_y
-        sz_pl = 0.5 * (sr_pl + st_pl)
         sigma_r[mask_pl] = sr_pl
-        sigma_z[mask_pl] = sz_pl
         sigma_theta[mask_pl] = st_pl
         sigma_vm[mask_pl] = sigma_y
 
@@ -266,10 +264,10 @@ def compute_cylinder_elastoplastic_solution(coords, E, nu, sigma_y, a=1.0, b=1.5
         gamma_el = ((1.0 + nu) / E) * (st_pl - sr_pl)
         epstn[mask_pl] = np.maximum(0.0, (gamma_tot - gamma_el) / np.sqrt(3.0))
 
+        # Axial stress in plastic zone via Hencky effective Poisson's ratio
         eta_p = (1.5 * E * epstn[mask_pl]) / sigma_y
         nu_eff = (nu + 0.5 * eta_p) / (1.0 + eta_p)
-        sz_pl = nu_eff * (sr_pl + st_pl)
-        sigma_z[mask_pl] = sz_pl
+        sigma_z[mask_pl] = nu_eff * (sr_pl + st_pl)
 
     return {
         'r': r,
@@ -740,7 +738,7 @@ def export_vtk_and_contours(
     if problem_type == 'cylinder':
         disp_plot_field = ur_field
         disp_label = 'Radial Displacement $u_r$ (m)'
-        disp_title = 'Radial Displacement $u_r(r, z)$ (Axisymmetric Elastoplastic BEM)'
+        disp_title = 'Radial Displacement $u_r(r, z)$'
     else:
         disp_plot_field = uz_field
         disp_label = 'Axial Displacement $u_z$ (m)'

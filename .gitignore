@@ -1,6 +1,10 @@
 *.o
 *.mod
 *.exe
+bem_axis_ep
 fort.*
 __pycache__/
 .ipynb_checkpoints/
+.vscode/
+.DS_Store
+Thumbs.db
