@@ -12,13 +12,9 @@ The solver models three-dimensional axisymmetric elastic and elastoplastic bodie
 
 1. **Axisymmetric Initial-Stress Elastoplastic Integral Equations**:
    - Solves the coupled axisymmetric boundary and interior Somigliana displacement/stress integral equations with meridian domain integrals of the 4-component initial plastic stress tensor $`\boldsymbol{\sigma}^p = [\sigma_{rr}^p,\, \sigma_{zz}^p,\, \tau_{rz}^p,\, \sigma_{\theta\theta}^p]^T`$:
-
-     ```math
-     \mathbf{A}_b \Delta \mathbf{X}_b = \mathbf{E}_b \Delta \boldsymbol{\sigma}^p, \qquad
-     \Delta \mathbf{u}_{\text{int}} = \mathbf{A}_u \Delta \mathbf{X}_b + \mathbf{E}_u \Delta \boldsymbol{\sigma}^p, \qquad
-     \Delta \boldsymbol{\sigma}^e = \mathbf{A}_\sigma \Delta \mathbf{X}_b + \mathbf{E}_\sigma \Delta \boldsymbol{\sigma}^p
-     ```
-
+     - Boundary system: $`\mathbf{A}_b \Delta \mathbf{X}_b = \mathbf{E}_b \Delta \boldsymbol{\sigma}^p`$
+     - Interior displacements: $`\Delta \mathbf{u}_{\text{int}} = \mathbf{A}_u \Delta \mathbf{X}_b + \mathbf{E}_u \Delta \boldsymbol{\sigma}^p`$
+     - Elastic stress predictor: $`\Delta \boldsymbol{\sigma}^e = \mathbf{A}_\sigma \Delta \mathbf{X}_b + \mathbf{E}_\sigma \Delta \boldsymbol{\sigma}^p`$
    - Explicitly includes the axisymmetric hoop coupling terms ($`\text{UXX}/r_q`$, $`\text{UYX}/r_q`$, and, normalized by $`2G = 1`$, $`\tilde{E}_{\theta\theta kl}^{\text{axi}} = (1+\nu)\,\tilde{E}_{rkl}^{\text{axi}}/r_p + \nu(\tilde{E}_{rrkl}^{\text{axi}} + \tilde{E}_{zzkl}^{\text{axi}})`$) derived from complete elliptic integrals of the first and second kinds ($`K(k), E(k)`$) and their exact derivatives with respect to $`(r_p, z_p)`$.
    - Eliminates boundary unknowns in memory via $`\mathbf{A}_c = \mathbf{A}_b^{-1} \mathbf{E}_b`$ (`SLNPD_MULTI` using LAPACK `DGESV`), forming the coupled plastic influence matrices $`\mathbf{E}_{ui} = \mathbf{E}_u + \mathbf{A}_u \mathbf{A}_c`$ and $`\mathbf{E} = \mathbf{E}_\sigma + \mathbf{A}_\sigma \mathbf{A}_c`$.
 
